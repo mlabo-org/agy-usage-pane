@@ -11,6 +11,14 @@ import {
   type Messages,
   type ResolvedLocale,
 } from './i18n';
+import {
+  computeAutoFailureBackoffMs,
+  decideAutoQuotaRefresh,
+  extractActivitySnapshot,
+  hasNewActivity,
+  type ActivitySnapshot,
+  type AutoRefreshReason,
+} from './auto-refresh';
 
 interface QuotaBucket {
   id: string;
@@ -108,7 +116,12 @@ const state: {
   quotaError: string | null;
   notice: Notice | null;
   refreshingQuota: boolean;
-  didInitialAutoFetch: boolean;
+  didInitialQuotaCheck: boolean;
+  lastActivity: ActivitySnapshot | null;
+  hasPendingActivity: boolean;
+  lastAutoAttemptMs: number;
+  consecutiveAutoFailures: number;
+  nextAutoAllowedMs: number;
   canSendMessage: boolean;
   sendingCompact: boolean;
   languagePref: LanguagePreference;
@@ -122,7 +135,12 @@ const state: {
   quotaError: null,
   notice: null,
   refreshingQuota: false,
-  didInitialAutoFetch: false,
+  didInitialQuotaCheck: false,
+  lastActivity: null,
+  hasPendingActivity: false,
+  lastAutoAttemptMs: 0,
+  consecutiveAutoFailures: 0,
+  nextAutoAllowedMs: 0,
   canSendMessage: false,
   sendingCompact: false,
   languagePref: 'auto',
@@ -284,10 +302,34 @@ function applyPreferences(prefs: Preferences | undefined): void {
   }
 }
 
+function isDocumentVisible(): boolean {
+  return typeof document === 'undefined' || document.visibilityState !== 'hidden';
+}
+
+function observeLocalActivity(localUsage: LocalUsage | undefined): void {
+  if (!localUsage) return;
+  const next = extractActivitySnapshot(localUsage.latestSession);
+  if (!next) return;
+  if (state.lastActivity && hasNewActivity(state.lastActivity, next)) {
+    state.hasPendingActivity = true;
+  }
+  state.lastActivity = next;
+}
+
+function isQuotaNewer(candidate: QuotaRecord, current: QuotaRecord | null): boolean {
+  if (!current) return true;
+  const candMs = Date.parse(candidate.fetchedAt);
+  const curMs = Date.parse(current.fetchedAt);
+  if (!Number.isFinite(candMs)) return false;
+  if (!Number.isFinite(curMs)) return true;
+  return candMs > curMs;
+}
+
 function applyPayload(payload: Payload | undefined): void {
   if (!payload) return;
   if (payload.localUsage) {
     state.localUsage = payload.localUsage;
+    observeLocalActivity(payload.localUsage);
   }
   if ('quota' in payload && payload.quota !== undefined) {
     state.quota = payload.quota;
@@ -341,23 +383,74 @@ async function handleLanguageChange(nextPref: LanguagePreference): Promise<void>
   }
 }
 
-async function triggerQuotaRefresh(force: boolean): Promise<void> {
+type QuotaRefreshReason = 'manual' | 'initial' | AutoRefreshReason;
+
+async function triggerQuotaRefresh(
+  force: boolean,
+  reason: QuotaRefreshReason = force ? 'manual' : 'initial',
+): Promise<void> {
   if (state.refreshingQuota) return;
+  const activityAtStart = state.lastActivity;
+  const startedAtMs = Date.now();
+  if (!force) {
+    state.lastAutoAttemptMs = startedAtMs;
+  }
   state.refreshingQuota = true;
-  state.quotaError = null;
-  state.notice = null;
+  if (force) {
+    state.quotaError = null;
+    state.notice = null;
+  }
   render();
   try {
     const res = await app.callServerTool({
       name: 'refresh_quota',
-      arguments: { force },
+      arguments: { force, reason },
     });
-    applyPayload(res.structuredContent as Payload | undefined);
+    const payload = res.structuredContent as Payload | undefined;
+    if (payload?.quotaSource === 'backoff') {
+      // Server-side backoff is active; keep current quota and avoid overwriting UI state.
+      return;
+    }
+    applyPayload(payload);
+    if (payload?.quotaError) {
+      if (!force) {
+        state.consecutiveAutoFailures += 1;
+        state.nextAutoAllowedMs =
+          Date.now() + computeAutoFailureBackoffMs(state.consecutiveAutoFailures);
+      }
+    } else if (payload?.quotaSource === 'live' || payload?.quotaSource === 'cache') {
+      state.consecutiveAutoFailures = 0;
+      state.nextAutoAllowedMs = 0;
+      if (!hasNewActivity(activityAtStart, state.lastActivity)) {
+        state.hasPendingActivity = false;
+      }
+    }
   } catch (err) {
     state.quotaError = err instanceof Error ? err.message : String(err);
+    if (!force) {
+      state.consecutiveAutoFailures += 1;
+      state.nextAutoAllowedMs =
+        Date.now() + computeAutoFailureBackoffMs(state.consecutiveAutoFailures);
+    }
   } finally {
     state.refreshingQuota = false;
     render();
+  }
+}
+
+function maybeTriggerAutoQuotaRefresh(nowMs: number = Date.now()): void {
+  const reason = decideAutoQuotaRefresh({
+    isVisible: isDocumentVisible(),
+    isRefreshing: state.refreshingQuota,
+    didInitialAutoFetch: state.didInitialQuotaCheck,
+    hasPendingActivity: state.hasPendingActivity,
+    quota: state.quota,
+    nowMs,
+    lastAutoAttemptMs: state.lastAutoAttemptMs,
+    nextAutoAllowedMs: state.nextAutoAllowedMs,
+  });
+  if (reason) {
+    void triggerQuotaRefresh(false, reason);
   }
 }
 
@@ -370,12 +463,23 @@ async function pollLocalUsage(): Promise<void> {
     const payload = res.structuredContent as Payload | undefined;
     if (payload?.localUsage) {
       state.localUsage = payload.localUsage;
+      observeLocalActivity(payload.localUsage);
     }
-    if (payload?.quota && !state.quota) {
+    if (payload?.quota && isQuotaNewer(payload.quota, state.quota)) {
       state.quota = payload.quota;
     }
     applyPreferences(payload?.preferences);
     render();
+
+    if (!state.didInitialQuotaCheck) {
+      state.didInitialQuotaCheck = true;
+      if (payload?.quotaStale && isDocumentVisible()) {
+        void triggerQuotaRefresh(false, 'initial');
+        return;
+      }
+    }
+
+    maybeTriggerAutoQuotaRefresh();
   } catch {
     // Ignore transient polling errors when view is closing or reloading.
   }
@@ -713,7 +817,7 @@ function render(): void {
   );
   refreshBtn.disabled = state.refreshingQuota;
   refreshBtn.addEventListener('click', () => {
-    void triggerQuotaRefresh(true);
+    void triggerQuotaRefresh(true, 'manual');
   });
   headerActions.append(refreshBtn);
 
@@ -752,9 +856,11 @@ app.ontoolresult = (result) => {
   applyPayload(payload);
   render();
 
-  if (payload?.quotaStale && !state.didInitialAutoFetch) {
-    state.didInitialAutoFetch = true;
-    void triggerQuotaRefresh(false);
+  if (!state.didInitialQuotaCheck) {
+    state.didInitialQuotaCheck = true;
+    if (payload?.quotaStale && isDocumentVisible()) {
+      void triggerQuotaRefresh(false, 'initial');
+    }
   }
 };
 
@@ -777,6 +883,12 @@ async function init(): Promise<void> {
       await pollLocalUsage();
     }
     render();
+
+    document.addEventListener('visibilitychange', () => {
+      if (isDocumentVisible()) {
+        void pollLocalUsage();
+      }
+    });
 
     setInterval(() => {
       void pollLocalUsage();

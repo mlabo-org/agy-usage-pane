@@ -181,7 +181,7 @@ export const MESSAGES: Record<SupportedLanguage, Messages> = {
     relativeHoursAgo: (n) => `${n}時間前`,
     relativeDaysAgo: (n) => `${n}日前`,
     resetUnknown: 'リセット時刻不明',
-    resetPassed: 'リセット済み（更新で再取得）',
+    resetPassed: 'リセット済み',
     resetCountdown: (days, hours, mins, localTime) => {
       const parts: string[] = [];
       if (days > 0) parts.push(`${days}日`);
@@ -208,7 +208,7 @@ export const MESSAGES: Record<SupportedLanguage, Messages> = {
     latestSessionLabel: (source) => `最新セッション (${source})`,
     tokenSummaryValue: (total, output, turns) => `${total} (出 ${output} / ${turns}t)`,
     footerText:
-      'ローカルログは通信なしで10秒ごとに更新。クォータは開いたとき（2分以上経過時）と手動更新ボタン時のみ公式 agy CLI を単発実行します（定期ポーリングなし）。',
+      'ローカルログは通信なしで10秒ごとに更新。クォータは会話が進んだとき（最短2分間隔）・リセット時刻通過後・手動更新時のみ公式 agy CLI を実行します（放置中・非表示中は通信なし）。',
     initError: (err) => `UI 初期化エラー: ${err}`,
     runtimeError: (err) => `UI 実行エラー: ${err}`,
   },
@@ -242,7 +242,7 @@ export const MESSAGES: Record<SupportedLanguage, Messages> = {
     relativeHoursAgo: (n) => `${n}h ago`,
     relativeDaysAgo: (n) => `${n}d ago`,
     resetUnknown: 'Reset time unknown',
-    resetPassed: 'Reset passed (refresh to update)',
+    resetPassed: 'Reset passed',
     resetCountdown: (days, hours, mins, localTime) => {
       const parts: string[] = [];
       if (days > 0) parts.push(`${days}d`);
@@ -269,7 +269,7 @@ export const MESSAGES: Record<SupportedLanguage, Messages> = {
     latestSessionLabel: (source) => `Latest session (${source})`,
     tokenSummaryValue: (total, output, turns) => `${total} (out ${output} / ${turns}t)`,
     footerText:
-      'Local logs refresh offline every 10s. Quotas run the official agy CLI once on open (if >2m stale) or on manual refresh (no background polling).',
+      'Local logs refresh offline every 10s. Quotas run the official agy CLI only after new turns (min 2m interval), after a reset boundary, or on manual refresh (no requests while idle or hidden).',
     initError: (err) => `UI initialization error: ${err}`,
     runtimeError: (err) => `UI runtime error: ${err}`,
   },

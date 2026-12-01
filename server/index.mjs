@@ -117,7 +117,7 @@ server.registerTool(
       quotaStore.loadCache(),
       preferencesStore.load(),
     ]);
-    const quotaStale = quotaStore.isStale();
+    const quotaStale = quotaStore.isStale() || quotaStore.needsResetRefresh();
     const structuredContent = {
       localUsage,
       quota: cachedQuota,
@@ -158,7 +158,7 @@ server.registerTool(
     const structuredContent = {
       localUsage,
       quota: cachedQuota,
-      quotaStale: quotaStore.isStale(),
+      quotaStale: quotaStore.isStale() || quotaStore.needsResetRefresh(),
       preferences,
     };
     return {
@@ -210,6 +210,7 @@ server.registerTool(
     description: 'Run official agy CLI once to refresh 5h and weekly quota balances.',
     inputSchema: {
       force: z.boolean().optional(),
+      reason: z.enum(['manual', 'initial', 'activity', 'reset']).optional(),
     },
     _meta: {
       ui: {
@@ -217,16 +218,16 @@ server.registerTool(
       },
     },
   },
-  async ({ force = false } = {}) => {
+  async ({ force = false, reason } = {}) => {
     const [result, localUsage, preferences] = await Promise.all([
-      quotaStore.refresh({ force }),
+      quotaStore.refresh({ force, reason }),
       collectLocalUsage(),
       preferencesStore.load(),
     ]);
     const structuredContent = {
       localUsage,
       quota: result.quota,
-      quotaStale: quotaStore.isStale(),
+      quotaStale: quotaStore.isStale() || quotaStore.needsResetRefresh(),
       quotaSource: result.source,
       quotaError: result.error,
       cooldownSeconds: result.cooldownSeconds ?? null,

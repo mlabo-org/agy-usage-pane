@@ -36996,6 +36996,30 @@ var execFileAsync2 = promisify2(execFile2);
 var AGY_TIMEOUT_MS = 2e4;
 var MANUAL_COOLDOWN_MS = 1e4;
 var AUTO_STALE_MS = 12e4;
+var RESET_GRACE_MS = 15e3;
+var RESET_MIN_GAP_MS = 3e4;
+var AUTO_FAILURE_BACKOFF_MS = [6e4, 12e4, 3e5, 6e5];
+function hasCrossedResetBoundary(quota, nowMs = Date.now(), graceMs = RESET_GRACE_MS) {
+  if (!quota?.fetchedAt || !Array.isArray(quota.groups)) {
+    return false;
+  }
+  const fetchedMs = Date.parse(quota.fetchedAt);
+  if (!Number.isFinite(fetchedMs)) {
+    return false;
+  }
+  for (const group of quota.groups) {
+    if (!Array.isArray(group?.buckets)) continue;
+    for (const bucket of group.buckets) {
+      if (!bucket?.resetTime) continue;
+      const resetMs = Date.parse(bucket.resetTime);
+      if (!Number.isFinite(resetMs)) continue;
+      if (fetchedMs < resetMs && nowMs >= resetMs + graceMs) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 function resolveAgyCandidates() {
   const candidates = [];
   if (process.env.ANTIGRAVITY_CLI_PATH) {
@@ -37067,6 +37091,9 @@ var QuotaStore = class {
     this.loaded = false;
     this.inFlight = null;
     this.lastAttemptMs = 0;
+    this.lastAutoAttemptMs = 0;
+    this.consecutiveAutoFailures = 0;
+    this.nextAutoAllowedMs = 0;
   }
   async loadCache() {
     if (this.loaded) {
@@ -37101,19 +37128,35 @@ var QuotaStore = class {
     }
     return nowMs - fetchedMs >= AUTO_STALE_MS;
   }
-  async refresh({ force = false } = {}) {
+  needsResetRefresh(nowMs = Date.now()) {
+    return hasCrossedResetBoundary(this.cached, nowMs);
+  }
+  async refresh({ force = false, reason = force ? "manual" : "auto" } = {}) {
     await this.loadCache();
     const nowMs = Date.now();
     if (this.inFlight) {
       return this.inFlight;
     }
-    if (!force && !this.isStale(nowMs) && this.cached) {
+    if (!force && nowMs < this.nextAutoAllowedMs) {
       return {
         ok: true,
-        source: "cache",
+        source: "backoff",
         quota: this.cached,
-        error: null
+        error: null,
+        backoffSeconds: Math.ceil((this.nextAutoAllowedMs - nowMs) / 1e3)
       };
+    }
+    if (!force && this.cached) {
+      const resetTriggered = reason === "reset" && this.needsResetRefresh(nowMs) && nowMs - this.lastAutoAttemptMs >= RESET_MIN_GAP_MS;
+      const staleTriggered = this.isStale(nowMs) && nowMs - this.lastAutoAttemptMs >= AUTO_STALE_MS;
+      if (!resetTriggered && !staleTriggered) {
+        return {
+          ok: true,
+          source: "cache",
+          quota: this.cached,
+          error: null
+        };
+      }
     }
     if (force && nowMs - this.lastAttemptMs < MANUAL_COOLDOWN_MS && this.cached) {
       const waitSecs = Math.ceil((MANUAL_COOLDOWN_MS - (nowMs - this.lastAttemptMs)) / 1e3);
@@ -37126,14 +37169,17 @@ var QuotaStore = class {
       };
     }
     this.lastAttemptMs = nowMs;
-    this.inFlight = this.#runRefresh();
+    if (!force) {
+      this.lastAutoAttemptMs = nowMs;
+    }
+    this.inFlight = this.#runRefresh({ force });
     try {
       return await this.inFlight;
     } finally {
       this.inFlight = null;
     }
   }
-  async #runRefresh() {
+  async #runRefresh({ force }) {
     const agyBin = await resolveAgyBinary();
     try {
       const { stdout } = await execFileAsync2(
@@ -37154,6 +37200,8 @@ var QuotaStore = class {
         ...parsed
       };
       await this.saveCache(record2);
+      this.consecutiveAutoFailures = 0;
+      this.nextAutoAllowedMs = 0;
       return {
         ok: true,
         source: "live",
@@ -37162,6 +37210,14 @@ var QuotaStore = class {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (!force) {
+        this.consecutiveAutoFailures += 1;
+        const backoffIdx = Math.min(
+          this.consecutiveAutoFailures - 1,
+          AUTO_FAILURE_BACKOFF_MS.length - 1
+        );
+        this.nextAutoAllowedMs = Date.now() + AUTO_FAILURE_BACKOFF_MS[backoffIdx];
+      }
       return {
         ok: false,
         source: this.cached ? "stale-cache" : "error",
@@ -37267,7 +37323,7 @@ server.registerTool(
       quotaStore.loadCache(),
       preferencesStore.load()
     ]);
-    const quotaStale = quotaStore.isStale();
+    const quotaStale = quotaStore.isStale() || quotaStore.needsResetRefresh();
     const structuredContent = {
       localUsage,
       quota: cachedQuota,
@@ -37307,7 +37363,7 @@ server.registerTool(
     const structuredContent = {
       localUsage,
       quota: cachedQuota,
-      quotaStale: quotaStore.isStale(),
+      quotaStale: quotaStore.isStale() || quotaStore.needsResetRefresh(),
       preferences
     };
     return {
@@ -37356,7 +37412,8 @@ server.registerTool(
     title: "Refresh Quota",
     description: "Run official agy CLI once to refresh 5h and weekly quota balances.",
     inputSchema: {
-      force: external_exports.boolean().optional()
+      force: external_exports.boolean().optional(),
+      reason: external_exports.enum(["manual", "initial", "activity", "reset"]).optional()
     },
     _meta: {
       ui: {
@@ -37364,16 +37421,16 @@ server.registerTool(
       }
     }
   },
-  async ({ force = false } = {}) => {
+  async ({ force = false, reason } = {}) => {
     const [result, localUsage, preferences] = await Promise.all([
-      quotaStore.refresh({ force }),
+      quotaStore.refresh({ force, reason }),
       collectLocalUsage(),
       preferencesStore.load()
     ]);
     const structuredContent = {
       localUsage,
       quota: result.quota,
-      quotaStale: quotaStore.isStale(),
+      quotaStale: quotaStore.isStale() || quotaStore.needsResetRefresh(),
       quotaSource: result.source,
       quotaError: result.error,
       cooldownSeconds: result.cooldownSeconds ?? null,

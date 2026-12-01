@@ -9,6 +9,31 @@ const execFileAsync = promisify(execFile);
 const AGY_TIMEOUT_MS = 20_000;
 const MANUAL_COOLDOWN_MS = 10_000;
 const AUTO_STALE_MS = 120_000;
+const RESET_GRACE_MS = 15_000;
+const RESET_MIN_GAP_MS = 30_000;
+const AUTO_FAILURE_BACKOFF_MS = [60_000, 120_000, 300_000, 600_000];
+
+export function hasCrossedResetBoundary(quota, nowMs = Date.now(), graceMs = RESET_GRACE_MS) {
+  if (!quota?.fetchedAt || !Array.isArray(quota.groups)) {
+    return false;
+  }
+  const fetchedMs = Date.parse(quota.fetchedAt);
+  if (!Number.isFinite(fetchedMs)) {
+    return false;
+  }
+  for (const group of quota.groups) {
+    if (!Array.isArray(group?.buckets)) continue;
+    for (const bucket of group.buckets) {
+      if (!bucket?.resetTime) continue;
+      const resetMs = Date.parse(bucket.resetTime);
+      if (!Number.isFinite(resetMs)) continue;
+      if (fetchedMs < resetMs && nowMs >= resetMs + graceMs) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function resolveAgyCandidates() {
   const candidates = [];
@@ -92,6 +117,9 @@ export class QuotaStore {
     this.loaded = false;
     this.inFlight = null;
     this.lastAttemptMs = 0;
+    this.lastAutoAttemptMs = 0;
+    this.consecutiveAutoFailures = 0;
+    this.nextAutoAllowedMs = 0;
   }
 
   async loadCache() {
@@ -130,7 +158,11 @@ export class QuotaStore {
     return nowMs - fetchedMs >= AUTO_STALE_MS;
   }
 
-  async refresh({ force = false } = {}) {
+  needsResetRefresh(nowMs = Date.now()) {
+    return hasCrossedResetBoundary(this.cached, nowMs);
+  }
+
+  async refresh({ force = false, reason = force ? 'manual' : 'auto' } = {}) {
     await this.loadCache();
     const nowMs = Date.now();
 
@@ -138,13 +170,32 @@ export class QuotaStore {
       return this.inFlight;
     }
 
-    if (!force && !this.isStale(nowMs) && this.cached) {
+    if (!force && nowMs < this.nextAutoAllowedMs) {
       return {
         ok: true,
-        source: 'cache',
+        source: 'backoff',
         quota: this.cached,
         error: null,
+        backoffSeconds: Math.ceil((this.nextAutoAllowedMs - nowMs) / 1000),
       };
+    }
+
+    if (!force && this.cached) {
+      const resetTriggered =
+        reason === 'reset' &&
+        this.needsResetRefresh(nowMs) &&
+        nowMs - this.lastAutoAttemptMs >= RESET_MIN_GAP_MS;
+      const staleTriggered =
+        this.isStale(nowMs) && nowMs - this.lastAutoAttemptMs >= AUTO_STALE_MS;
+
+      if (!resetTriggered && !staleTriggered) {
+        return {
+          ok: true,
+          source: 'cache',
+          quota: this.cached,
+          error: null,
+        };
+      }
     }
 
     if (force && nowMs - this.lastAttemptMs < MANUAL_COOLDOWN_MS && this.cached) {
@@ -159,7 +210,10 @@ export class QuotaStore {
     }
 
     this.lastAttemptMs = nowMs;
-    this.inFlight = this.#runRefresh();
+    if (!force) {
+      this.lastAutoAttemptMs = nowMs;
+    }
+    this.inFlight = this.#runRefresh({ force });
     try {
       return await this.inFlight;
     } finally {
@@ -167,7 +221,7 @@ export class QuotaStore {
     }
   }
 
-  async #runRefresh() {
+  async #runRefresh({ force }) {
     const agyBin = await resolveAgyBinary();
     try {
       const { stdout } = await execFileAsync(
@@ -188,6 +242,8 @@ export class QuotaStore {
         ...parsed,
       };
       await this.saveCache(record);
+      this.consecutiveAutoFailures = 0;
+      this.nextAutoAllowedMs = 0;
       return {
         ok: true,
         source: 'live',
@@ -196,6 +252,14 @@ export class QuotaStore {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (!force) {
+        this.consecutiveAutoFailures += 1;
+        const backoffIdx = Math.min(
+          this.consecutiveAutoFailures - 1,
+          AUTO_FAILURE_BACKOFF_MS.length - 1,
+        );
+        this.nextAutoAllowedMs = Date.now() + AUTO_FAILURE_BACKOFF_MS[backoffIdx];
+      }
       return {
         ok: false,
         source: this.cached ? 'stale-cache' : 'error',

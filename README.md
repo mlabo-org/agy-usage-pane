@@ -8,8 +8,8 @@ A compact Usage Monitor plugin (MCP App) for Google Antigravity's right side pan
 
 ## Features
 
-- **5h & Weekly Quota Balances**: Runs the official `agy` CLI (`agy --print /usage --output-format json`) on demand to display per-model-group remaining bars and reset countdowns.
-  - Automatic background polling is intentionally omitted out of respect for the service terms. To check your latest quota balances, manually click the **Refresh** button (**クォータ更新** in Japanese UI) inside the panel (an initial fetch runs once on panel open only if cached data is older than 2 minutes, and manual refreshes have a 10-second cooldown).
+- **5h & Weekly Quota Balances**: Runs the official `agy` CLI in headless mode (`agy --print /usage --output-format json`) to display per-model-group remaining bars and reset countdowns.
+  - Instead of blind periodic polling, quotas refresh only **when a conversation advances** (after new `PLANNER_RESPONSE` activity appears in local `transcript.jsonl`, throttled to a 2-minute minimum interval), **once after a bucket reset boundary passes** (after a 15-second grace delay), on initial panel open (if cached data is older than 2 minutes or past a reset), or when you manually click **Refresh** (**クォータ更新** in Japanese UI). No requests are sent while idle or while the pane is hidden; automatic failures back off progressively (1m → 2m → 5m → 10m), and manual refreshes keep a 10-second cooldown.
 - **Offline Local Usage & Cache Stats**: Reads local `transcript.jsonl` logs under `~/.gemini/antigravity/brain` and `~/.gemini/antigravity-cli/brain` every 10 seconds with zero network calls:
   - Estimated context size and active model for the latest session
   - Cache hit rate, token breakdown, and per-model summary (last 60 minutes and latest session)
